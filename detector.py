@@ -1,52 +1,131 @@
+import time
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
+CLASS_NAMES = {
+    0: "D00",
+    1: "D10",
+    2: "D20",
+    3: "D40",
+}
+
+CLASS_COLORS = {
+    "D00": (255, 191, 0),   # Cyan-Blue (BGR)
+    "D10": (0, 215, 255),   # Gold
+    "D20": (0, 140, 255),   # Orange
+    "D40": (68, 68, 239),   # Red
+}
+
+
 class RoadDamageDetector:
-    def __init__(self, model_path="best.pt", conf_threshold=0.33, imgsz=800):
-        self.model = YOLO(model_path)
-        self.conf_threshold = conf_threshold
-        self.imgsz = imgsz
-        # CLAHE filter matching the exact training preprocessing pipeline
+    def __init__(self, weights_path: str = "weights/best.pt"):
+        self.model = YOLO(weights_path)
         self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        self.class_names = {
-            0: "D00 - Longitudinal Crack",
-            1: "D10 - Transverse Crack",
-            2: "D20 - Alligator Crack",
-            3: "D40 - Pothole"
-        }
 
-    def preprocess(self, frame: np.ndarray) -> np.ndarray:
+    def _preprocess(self, frame: np.ndarray) -> np.ndarray:
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-        l, a, b = cv2.split(lab)
-        l = self.clahe.apply(l)
-        return cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
+        l_channel, a_channel, b_channel = cv2.split(lab)
+        l_enhanced = self.clahe.apply(l_channel)
+        merged = cv2.merge((l_enhanced, a_channel, b_channel))
+        return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
 
-    def predict_frame(self, frame: np.ndarray):
-        processed_frame = self.preprocess(frame)
-        results = self.model.predict(
-            source=processed_frame,
-            imgsz=self.imgsz,
-            conf=self.conf_threshold,
-            verbose=False
-        )[0]
+    @staticmethod
+    def _clamp_conf(conf: float) -> float:
+        return max(0.05, min(0.95, float(conf)))
 
-        detections = []
-        for box in results.boxes:
-            cls_id = int(box.cls[0])
-            conf = float(box.conf[0])
-            x1, y1, x2, y2 = map(int, box.xyxy[0])
-            detections.append({
-                "class_id": cls_id,
-                "label": self.class_names.get(cls_id, str(cls_id)),
-                "confidence": round(conf, 3),
-                "bbox": [x1, y1, x2, y2]
-            })
+    @staticmethod
+    def _assess_condition(counts: dict) -> str:
+        total = sum(counts.values())
+        if total == 0:
+            return "Good"
+        if counts.get("D40", 0) >= 1 or counts.get("D20", 0) >= 2 or total >= 5:
+            return "Dangerous"
+        return "Fair"
 
-        annotated_frame = results.plot()
-        return annotated_frame, detections
+    def predict_frame(self, frame: np.ndarray, conf: float = 0.33):
+        conf = self._clamp_conf(conf)
+        start = time.perf_counter()
 
-if __name__ == "__main__":
-    # Quick usage example for Backend integration
-    detector = RoadDamageDetector(model_path="best.pt", conf_threshold=0.33, imgsz=800)
-    print("RoadDamageDetector initialized successfully!")
+        processed = self._preprocess(frame)
+        results = self.model.predict(processed, imgsz=800, conf=conf, verbose=False)[0]
+
+        counts = {"D00": 0, "D10": 0, "D20": 0, "D40": 0}
+        annotated = frame.copy()
+
+        if results.boxes is not None:
+            for box in results.boxes:
+                cls_id = int(box.cls[0])
+                label = CLASS_NAMES.get(cls_id, results.names.get(cls_id, str(cls_id)))
+                score = float(box.conf[0])
+
+                if label in counts:
+                    counts[label] += 1
+
+                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                color = CLASS_COLORS.get(label, (0, 255, 0))
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+
+                tag = f"{label} {score:.2f}"
+                (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                cv2.rectangle(annotated, (x1, max(0, y1 - th - 8)), (x1 + tw + 6, y1), color, -1)
+                cv2.putText(
+                    annotated,
+                    tag,
+                    (x1 + 3, max(th + 2, y1 - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (15, 15, 15),
+                    2,
+                )
+
+        elapsed = max(time.perf_counter() - start, 1e-6)
+        fps = round(1.0 / elapsed, 2)
+        road_condition = self._assess_condition(counts)
+
+        return annotated, counts, fps, road_condition
+
+    def process_video(self, input_path: str, output_path: str, conf: float = 0.33):
+        conf = self._clamp_conf(conf)
+        cap = cv2.VideoCapture(input_path)
+        if not cap.isOpened():
+            raise ValueError("Could not open uploaded video file.")
+
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+        src_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(output_path, fourcc, src_fps, (width, height))
+
+        total_counts = {"D00": 0, "D10": 0, "D20": 0, "D40": 0}
+        frames_processed = 0
+        start_total = time.perf_counter()
+
+        try:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+
+                annotated, frame_counts, _, _ = self.predict_frame(frame, conf=conf)
+                writer.write(annotated)
+
+                for k in total_counts:
+                    total_counts[k] += frame_counts[k]
+                frames_processed += 1
+        finally:
+            cap.release()
+            writer.release()
+
+        total_elapsed = max(time.perf_counter() - start_total, 1e-6)
+        avg_fps = round(frames_processed / total_elapsed, 2)
+        road_condition = self._assess_condition(total_counts)
+
+        return {
+            "counts": total_counts,
+            "fps": avg_fps,
+            "road_condition": road_condition,
+            "frames_processed": frames_processed,
+            "conf": conf,
+        }

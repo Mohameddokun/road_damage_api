@@ -89,7 +89,7 @@ async def predict_video(
 async def ws_live(websocket: WebSocket, conf: float = Query(0.33)):
     await websocket.accept()
     current_conf = max(0.05, min(0.95, float(conf)))
-
+    tracker = detector.create_tracker(pothole_min_hits=2)
     try:
         while True:
             message = await websocket.receive()
@@ -115,7 +115,7 @@ async def ws_live(websocket: WebSocket, conf: float = Query(0.33)):
             if frame is None:
                 continue
 
-            annotated, counts, fps, road_condition = detector.predict_frame(frame, conf=current_conf)
+            annotated, counts, fps, road_condition = detector.predict_frame(frame, conf=current_conf, tracker=tracker)
             _, encoded = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             b64_frame = base64.b64encode(encoded.tobytes()).decode("utf-8")
 

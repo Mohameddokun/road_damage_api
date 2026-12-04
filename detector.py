@@ -3,13 +3,6 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-CLASS_NAMES = {
-    0: "D00",
-    1: "D10",
-    2: "D20",
-    3: "D40",
-}
-
 CLASS_COLORS = {
     "D00": (255, 191, 0),   # Cyan-Blue (BGR)
     "D10": (0, 215, 255),   # Gold
@@ -17,10 +10,26 @@ CLASS_COLORS = {
     "D40": (68, 68, 239),   # Red
 }
 
+LABEL_ALIASES = {
+    "d00": "D00",
+    "longitudinal": "D00",
+    "longitudinal crack": "D00",
+    "d10": "D10",
+    "transverse": "D10",
+    "transverse crack": "D10",
+    "d20": "D20",
+    "alligator": "D20",
+    "alligator crack": "D20",
+    "d40": "D40",
+    "pothole": "D40",
+    "potholes": "D40",
+}
+
 
 class RoadDamageDetector:
-    def __init__(self, weights_path: str = "weights/best.pt"):
+    def __init__(self, weights_path: str = "weights/best.pt", use_clahe: bool = True):
         self.model = YOLO(weights_path)
+        self.use_clahe = use_clahe
         self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
     def _preprocess(self, frame: np.ndarray) -> np.ndarray:
@@ -35,6 +44,14 @@ class RoadDamageDetector:
         return max(0.05, min(0.95, float(conf)))
 
     @staticmethod
+    def _normalize_label(raw_name: str) -> str:
+        key = str(raw_name).strip().lower()
+        for prefix in ("d00", "d10", "d20", "d40"):
+            if key.startswith(prefix):
+                return prefix.upper()
+        return LABEL_ALIASES.get(key, str(raw_name))
+
+    @staticmethod
     def _assess_condition(counts: dict) -> str:
         total = sum(counts.values())
         if total == 0:
@@ -43,12 +60,13 @@ class RoadDamageDetector:
             return "Dangerous"
         return "Fair"
 
-    def predict_frame(self, frame: np.ndarray, conf: float = 0.33):
+    def predict_frame(self, frame: np.ndarray, conf: float = 0.33, use_clahe: bool | None = None):
         conf = self._clamp_conf(conf)
+        apply_clahe = self.use_clahe if use_clahe is None else use_clahe
         start = time.perf_counter()
 
-        processed = self._preprocess(frame)
-        results = self.model.predict(processed, imgsz=800, conf=conf, verbose=False)[0]
+        inp = self._preprocess(frame) if apply_clahe else frame
+        results = self.model.predict(inp, imgsz=800, conf=conf, verbose=False)[0]
 
         counts = {"D00": 0, "D10": 0, "D20": 0, "D40": 0}
         annotated = frame.copy()
@@ -56,7 +74,8 @@ class RoadDamageDetector:
         if results.boxes is not None:
             for box in results.boxes:
                 cls_id = int(box.cls[0])
-                label = CLASS_NAMES.get(cls_id, results.names.get(cls_id, str(cls_id)))
+                raw_name = results.names.get(cls_id, str(cls_id))
+                label = self._normalize_label(raw_name)
                 score = float(box.conf[0])
 
                 if label in counts:

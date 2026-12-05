@@ -10,7 +10,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSo
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from detector import RoadDamageDetector
+from tracker import RoadDamageDetector
 
 app = FastAPI(title="Road Damage Detection API", version="0.2.0")
 
@@ -26,7 +26,10 @@ os.makedirs("outputs", exist_ok=True)
 os.makedirs("temp_uploads", exist_ok=True)
 app.mount("/outputs", StaticFiles(directory="outputs"), name="outputs")
 
-detector = RoadDamageDetector("weights/best.pt")
+detector = RoadDamageDetector(
+    crack_weights_path="weights/best.pt",
+    pothole_weights_path="weights/best_pothole.pt",
+)
 
 
 @app.get("/health")
